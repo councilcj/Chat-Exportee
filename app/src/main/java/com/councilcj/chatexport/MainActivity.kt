@@ -1,6 +1,11 @@
 @file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 package com.councilcj.chatexport
 
+import android.content.Intent
+import android.webkit.WebView
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -80,11 +85,17 @@ class MainActivity : ComponentActivity() {
         step = 2
     }
 
-    private fun textChannels(g: String) = JSONArray(api.get("/guilds/$g/channels")).objects().filter { it.getInt("type") in listOf(0, 2, 5) }
+    private fun textChannels(g: String) = JSONArray(api.get("/guilds/$g/channels")).objects().filter { it.getInt("type") in listOf(0, 2, 5, 15) }
+
+    private var viewing by mutableStateOf<List<java.io.File>?>(null)
+    private var shown by mutableStateOf<java.io.File?>(null)
 
     private fun export(uri: Uri) {
+        runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        startForegroundService(Intent(this, ExportService::class.java))
         runOnUiThread { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         work {
+            try {
             val prefs = getSharedPreferences("last", MODE_PRIVATE)
             var ok = 0; var failed = 0
             ZipOutputStream(contentResolver.openOutputStream(uri, "wt")!!).use { zip ->
@@ -100,12 +111,16 @@ class MainActivity : ComponentActivity() {
                     } catch (e: Exception) { failed++ }
                 }
                 for ((id, name) in picked.toMap()) if (id !in servers) one(id, name, opts[id] ?: Opt())
-                for (g in servers.toList()) for (ch in textChannels(g)) {
-                    val id = ch.getString("id")
-                    if (id !in skipped) one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: Opt())
+                for (g in servers.toList()) {
+                    val list = textChannels(g).filter { it.getString("id") !in skipped }
+                    for (ch in list) if (ch.getInt("type") != 15) { val id = ch.getString("id"); one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: Opt()) }
+                    note = "Finding threads"
+                    for (t in threads(api, g, list, !account)) { val p = t.getString("parent_id"); one(t.getString("id"), picked[g] + " " + t.getString("name"), opts[p] ?: opts[g] ?: Opt()) }
                 }
             }
             note = "Saved $ok chats. $failed failed or had no access."
+            remember(this, "history", JSONObject().put("name", java.time.LocalDateTime.now().toString().take(19).replace('T', ' ') + " · $ok chats").put("uri", uri.toString()))
+            } finally { stopService(Intent(this, ExportService::class.java)) }
         }
     }
 
@@ -115,6 +130,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun App() {
         val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { it?.let(::export) }
+        val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { save.launch("discord-export.zip") }
         BackHandler(step > 0) { if (!busy) step-- }
         Scaffold(
             floatingActionButton = {
@@ -128,7 +144,7 @@ class MainActivity : ComponentActivity() {
                             step = 1
                         }
                         step == 2 -> if (picked.isEmpty()) note = "Select at least one chat." else { note = ""; step = 3 }
-                        else -> save.launch("discord-export.zip")
+                        else -> if (Build.VERSION.SDK_INT >= 33) ask.launch("android.permission.POST_NOTIFICATIONS") else save.launch("discord-export.zip")
                     }
                 }, shape = RoundedCornerShape(50)) { Text(if (step == 3) "Export" else "Next") }
             }
@@ -144,6 +160,25 @@ class MainActivity : ComponentActivity() {
             }
         }
         editing?.let { (id, title) -> Settings(id, title) }
+        viewing?.let { Viewer(it) }
+    }
+
+    @Composable private fun Viewer(files: List<java.io.File>) {
+        Dialog(onDismissRequest = { if (shown != null) shown = null else viewing = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(Modifier.fillMaxSize()) {
+                val f = shown
+                if (f == null) Page {
+                    TextButton({ viewing = null }) { Text("Close") }
+                    for (file in files) FilledTonalButton({ shown = file }, Modifier.fillMaxWidth()) { Text(file.parentFile!!.name + " / " + file.name) }
+                } else AndroidView(factory = { c ->
+                    WebView(c).apply {
+                        settings.javaScriptEnabled = false
+                        settings.allowFileAccess = true
+                        loadUrl(Uri.fromFile(f).toString())
+                    }
+                }, modifier = Modifier.fillMaxSize())
+            }
+        }
     }
 
     @Composable private fun Page(content: @Composable ColumnScope.() -> Unit) =
@@ -170,6 +205,8 @@ class MainActivity : ComponentActivity() {
         OutlinedTextField(token, { token = it }, label = { Text("Token") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
         Choices(listOf("Bot", "My account"), { (it == "Bot") != account }) { account = it != "Bot" }
         if (account) Text("Account tokens break Discord's terms and risk a ban.", color = MaterialTheme.colorScheme.error)
+        for (h in saved(this@MainActivity, "history").take(5))
+            OutlinedButton({ work { viewing = unpack(this@MainActivity, Uri.parse(h.getString("uri"))) } }, Modifier.fillMaxWidth()) { Text(h.getString("name")) }
     }
 
     @Composable private fun Confirm() {
@@ -265,6 +302,12 @@ class MainActivity : ComponentActivity() {
                 Text(title, style = MaterialTheme.typography.headlineMediumEmphasized)
                 @Composable fun field(label: String, value: String, set: (String) -> Unit) =
                     OutlinedTextField(value, set, label = { Text(label) }, singleLine = true, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth())
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    var version by remember { mutableIntStateOf(0) }
+                    val presets = remember(version) { saved(this@MainActivity, "presets") }
+                    for (p in presets) SuggestionChip({ o = opt(p) }, { Text(p.getString("name")) })
+                    AssistChip({ remember(this@MainActivity, "presets", o.json()); version++ }, { Text("+ Save preset") })
+                }
                 field("How many messages (blank = all)", if (o.count == 0) "" else o.count.toString()) { o = o.copy(count = it.toIntOrNull() ?: 0) }
                 Choices(listOf("First → last", "Last → first"), { (it == "First → last") == o.oldestFirst }) { o = o.copy(oldestFirst = it == "First → last") }
                 Choices(listOf("HTML", "JSON", "CSV", "TXT", "All"), { it.lowercase() in o.formats }) {
