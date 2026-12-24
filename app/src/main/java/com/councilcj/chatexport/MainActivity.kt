@@ -1,0 +1,295 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+package com.councilcj.chatexport
+
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.graphics.shapes.RoundedPolygon
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URL
+import java.util.zip.ZipOutputStream
+import kotlin.concurrent.thread
+import kotlin.math.abs
+
+class MainActivity : ComponentActivity() {
+    private var step by mutableIntStateOf(0)
+    private var busy by mutableStateOf(false)
+    private var note by mutableStateOf("")
+    private var account by mutableStateOf(false)
+    private var token by mutableStateOf("")
+    private lateinit var api: Api
+    private var me by mutableStateOf(JSONObject())
+    private var guilds by mutableStateOf(listOf<JSONObject>())
+    private var dms by mutableStateOf(listOf<JSONObject>())
+    private val picked = mutableStateMapOf<String, String>()      // DM or server id -> name
+    private val servers = mutableStateListOf<String>()
+    private val opts = mutableStateMapOf<String, Opt>()
+    private val channels = mutableStateMapOf<String, List<JSONObject>>()
+    private val skipped = mutableStateListOf<String>()
+    private var editing by mutableStateOf<Pair<String, String>?>(null) // id to title
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        setContent {
+            val dark = isSystemInDarkTheme()
+            val c = LocalContext.current
+            val colors = if (Build.VERSION.SDK_INT >= 31) (if (dark) dynamicDarkColorScheme(c) else dynamicLightColorScheme(c))
+                else if (dark) darkColorScheme() else expressiveLightColorScheme()
+            MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive()) { App() }
+        }
+    }
+
+    private fun work(block: () -> Unit) {
+        if (busy) return
+        busy = true; note = ""
+        thread {
+            try { block() } catch (e: Exception) { note = "Failed: ${e.message}" }
+            busy = false
+        }
+    }
+
+    private fun load() = work {
+        guilds = JSONArray(api.get("/users/@me/guilds")).objects()
+        dms = if (account) JSONArray(api.get("/users/@me/channels")).objects() else emptyList()
+        step = 2
+    }
+
+    private fun textChannels(g: String) = JSONArray(api.get("/guilds/$g/channels")).objects().filter { it.getInt("type") in listOf(0, 2, 5) }
+
+    private fun export(uri: Uri) {
+        runOnUiThread { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        work {
+            val prefs = getSharedPreferences("last", MODE_PRIVATE)
+            var ok = 0; var failed = 0
+            ZipOutputStream(contentResolver.openOutputStream(uri, "wt")!!).use { zip ->
+                fun one(id: String, name: String, o: Opt) {
+                    note = "Exporting $name"
+                    try {
+                        val (found, newest) = api.messages(id, o, prefs.getLong(id, 0))
+                        writeChat(zip, name, id, if (o.oldestFirst) found.asReversed() else found, o)
+                        // only move the bookmark after a complete, unfiltered export
+                        if (newest > 0 && o.count == 0 && !o.mediaOnly && (o.keyword + o.people + o.from + o.to).isBlank())
+                            prefs.edit().putLong(id, newest).apply()
+                        ok++
+                    } catch (e: Exception) { failed++ }
+                }
+                for ((id, name) in picked.toMap()) if (id !in servers) one(id, name, opts[id] ?: Opt())
+                for (g in servers.toList()) for (ch in textChannels(g)) {
+                    val id = ch.getString("id")
+                    if (id !in skipped) one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: Opt())
+                }
+            }
+            note = "Saved $ok chats. $failed failed or had no access."
+        }
+    }
+
+    private fun toggle(id: String, name: String, server: Boolean) {
+        if (picked.remove(id) != null) servers.remove(id) else { picked[id] = name; if (server) servers.add(id) }
+    }
+
+    @Composable private fun App() {
+        val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { it?.let(::export) }
+        BackHandler(step > 0) { if (!busy) step-- }
+        Scaffold(
+            floatingActionButton = {
+                if (step != 1) MediumExtendedFloatingActionButton(onClick = {
+                    when {
+                        busy -> {}
+                        step == 0 -> if (token.isNotBlank()) work {
+                            api = Api(token.trim(), account)
+                            me = JSONObject(api.get("/users/@me"))
+                            picked.clear(); servers.clear(); opts.clear(); channels.clear(); skipped.clear()
+                            step = 1
+                        }
+                        step == 2 -> if (picked.isEmpty()) note = "Select at least one chat." else { note = ""; step = 3 }
+                        else -> save.launch("discord-export.zip")
+                    }
+                }, shape = RoundedCornerShape(50)) { Text(if (step == 3) "Export" else "Next") }
+            }
+        ) { pad ->
+            Column(Modifier.fillMaxSize().padding(pad).padding(horizontal = 20.dp)) {
+                LinearWavyProgressIndicator(progress = { (step + 1) / 4f }, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp))
+                Text(listOf("Let's get\nyou in", "Is this\nyou?", "Pick your\nchats", "Ready to\nexport")[step], style = MaterialTheme.typography.displayMediumEmphasized, fontWeight = FontWeight.Black)
+                if (busy) LoadingIndicator(Modifier.align(Alignment.CenterHorizontally))
+                if (note.isNotEmpty()) Text(note, Modifier.padding(vertical = 8.dp))
+                AnimatedContent(step, transitionSpec = { slideInHorizontally(spring(0.75f, 300f)) { it } + fadeIn() togetherWith fadeOut() }, label = "step") { s ->
+                    when (s) { 0 -> SignIn(); 1 -> Confirm(); 2 -> Picker(); else -> Summary() }
+                }
+            }
+        }
+        editing?.let { (id, title) -> Settings(id, title) }
+    }
+
+    @Composable private fun Page(content: @Composable ColumnScope.() -> Unit) =
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 16.dp, bottom = 120.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+
+    @Composable private fun Blob(shape: RoundedPolygon, label: String) =
+        Box(Modifier.size(160.dp).background(MaterialTheme.colorScheme.tertiaryContainer, shape.toShape()), Alignment.Center) {
+            Text(label, style = MaterialTheme.typography.displayMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
+        }
+
+    @Composable private fun Choices(names: List<String>, on: (String) -> Boolean, pick: (String) -> Unit) =
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+            names.forEachIndexed { i, n ->
+                ToggleButton(checked = on(n), onCheckedChange = { pick(n) }, shapes = when (i) {
+                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                    names.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                }) { Text(n) }
+            }
+        }
+
+    @Composable private fun SignIn() = Page {
+        Box(Modifier.align(Alignment.CenterHorizontally)) { Blob(MaterialShapes.Cookie12Sided, "⌁") }
+        OutlinedTextField(token, { token = it }, label = { Text("Token") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth())
+        Choices(listOf("Bot", "My account"), { (it == "Bot") != account }) { account = it != "Bot" }
+        if (account) Text("Account tokens break Discord's terms and risk a ban.", color = MaterialTheme.colorScheme.error)
+    }
+
+    @Composable private fun Confirm() {
+        var drag by remember { mutableFloatStateOf(0f) }
+        val x by animateFloatAsState(drag, spring(0.6f, 400f), label = "x")
+        // the whole screen area takes the swipe, not just the card
+        Column(Modifier.fillMaxSize().pointerInput(Unit) {
+            detectHorizontalDragGestures(
+                onDragEnd = { if (!busy && abs(drag) > size.width / 4) { if (drag > 0) load() else step = 0 }; drag = 0f },
+                onDragCancel = { drag = 0f }
+            ) { change, d -> change.consume(); drag += d }
+        }.padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            ElevatedCard(Modifier.fillMaxWidth().graphicsLayer { translationX = x; rotationZ = x / 50 }, shape = RoundedCornerShape(48.dp)) {
+                Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    val id = me.optString("id")
+                    val name = if (me.isNull("global_name")) me.optString("username") else me.optString("global_name")
+                    if (me.isNull("avatar")) Blob(MaterialShapes.Cookie9Sided, name.take(1))
+                    else Picture("https://cdn.discordapp.com/avatars/$id/${me.optString("avatar")}.png?size=256", Modifier.size(160.dp).clip(MaterialShapes.Cookie9Sided.toShape()))
+                    Text(name, style = MaterialTheme.typography.headlineLargeEmphasized)
+                    Text("@${me.optString("username")}\nID $id")
+                }
+            }
+            Text("Swipe right for yes, left for no")
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                FilledTonalButton({ step = 0 }, Modifier.height(72.dp).width(110.dp), enabled = !busy) { Text("No") }
+                Button({ load() }, Modifier.height(72.dp).width(150.dp), enabled = !busy) { Text("Yes") }
+            }
+        }
+    }
+
+    @Composable private fun Picture(url: String, m: Modifier) {
+        val img by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, url) {
+            thread { runCatching { value = URL(url).openStream().use { BitmapFactory.decodeStream(it) }?.asImageBitmap() } }
+        }
+        img?.let { Image(it, null, m) } ?: Box(m.background(MaterialTheme.colorScheme.secondaryContainer))
+    }
+
+    @Composable private fun ChatRow(name: String, sub: String, on: Boolean, icon: String?, tap: () -> Unit, hold: () -> Unit) {
+        val corner by animateDpAsState(if (on) 32.dp else 12.dp, spring(0.6f, 500f), label = "c")
+        Surface(color = if (on) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(corner),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(corner)).combinedClickable(onClick = tap, onLongClick = hold)) {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(on, { tap() })
+                icon?.let { Picture(it, Modifier.padding(end = 12.dp).size(44.dp).clip(RoundedCornerShape(16.dp))) }
+                Column { Text(name, style = MaterialTheme.typography.titleMedium); Text(sub, style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+    }
+
+    @Composable private fun Picker() = Page {
+        var query by remember { mutableStateOf("") }
+        var openServers by remember { mutableStateOf(false) }
+        var openDms by remember { mutableStateOf(false) }
+        OutlinedTextField(query, { query = it }, label = { Text("Search chats") }, singleLine = true, shape = RoundedCornerShape(50), modifier = Modifier.fillMaxWidth())
+        Text("Tap to select, hold for settings.")
+        FilledTonalButton({ openServers = !openServers }, Modifier.fillMaxWidth().height(64.dp)) { Text((if (openServers) "⌄" else "›") + "  Servers") }
+        if (openServers) for (g in guilds) {
+            val id = g.getString("id"); val name = g.getString("name")
+            if (name.contains(query, true)) ChatRow(name, (opts[id] ?: Opt()).label(), id in picked,
+                if (g.isNull("icon")) null else "https://cdn.discordapp.com/icons/$id/${g.getString("icon")}.png?size=96",
+                { toggle(id, name, true) }) { picked[id] = name; if (id !in servers) servers.add(id); editing = id to name }
+        }
+        FilledTonalButton({ openDms = !openDms }, Modifier.fillMaxWidth().height(64.dp)) { Text((if (openDms) "⌄" else "›") + "  DMs") }
+        if (openDms) {
+            if (!account) Text("Bot tokens can't list DMs.")
+            for (d in dms) {
+                val id = d.getString("id")
+                val name = if (d.isNull("name")) d.optJSONArray("recipients")?.objects()?.joinToString { it.getString("username") }.orEmpty() else d.getString("name")
+                if (name.contains(query, true)) ChatRow(name, (opts[id] ?: Opt()).label(), id in picked, null, { toggle(id, name, false) }) { picked[id] = name; editing = id to name }
+            }
+        }
+    }
+
+    @Composable private fun Summary() = Page {
+        for ((id, name) in picked) ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(32.dp)) {
+            Column(Modifier.padding(20.dp)) {
+                Text(name, style = MaterialTheme.typography.titleLargeEmphasized)
+                Text((opts[id] ?: Opt()).label())
+                if (id in servers) {
+                    val list = channels[id]
+                    if (list == null) Text("Entire server")
+                    else for (ch in list) { val c = ch.getString("id"); if (c !in skipped) Text("#${ch.getString("name")}: ${(opts[c] ?: opts[id] ?: Opt()).label()}") }
+                }
+            }
+        }
+    }
+
+    @Composable private fun Settings(id: String, title: String) {
+        val parent = channels.entries.firstOrNull { e -> e.value.any { it.getString("id") == id } }?.key
+        var o by remember(id) { mutableStateOf(opts[id] ?: opts[parent] ?: Opt()) }
+        ModalBottomSheet(onDismissRequest = { editing = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(title, style = MaterialTheme.typography.headlineMediumEmphasized)
+                @Composable fun field(label: String, value: String, set: (String) -> Unit) =
+                    OutlinedTextField(value, set, label = { Text(label) }, singleLine = true, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth())
+                field("How many messages (blank = all)", if (o.count == 0) "" else o.count.toString()) { o = o.copy(count = it.toIntOrNull() ?: 0) }
+                Choices(listOf("First → last", "Last → first"), { (it == "First → last") == o.oldestFirst }) { o = o.copy(oldestFirst = it == "First → last") }
+                Choices(listOf("HTML", "JSON", "CSV", "TXT", "All"), { it.lowercase() in o.formats }) {
+                    val f = it.lowercase()
+                    val next = if (f == "all") setOf("html", "json", "csv", "txt") else if (f in o.formats) o.formats - f else o.formats + f
+                    if (next.isNotEmpty()) o = o.copy(formats = next)
+                }
+                field("From date (YYYY-MM-DD)", o.from) { o = o.copy(from = it) }
+                field("To date (YYYY-MM-DD)", o.to) { o = o.copy(to = it) }
+                field("Keyword", o.keyword) { o = o.copy(keyword = it) }
+                field("People (usernames, comma separated)", o.people) { o = o.copy(people = it) }
+                @Composable fun switch(label: String, on: Boolean, set: (Boolean) -> Unit) =
+                    Row(verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f)); Switch(on, set) }
+                switch("Only media or links", o.mediaOnly) { o = o.copy(mediaOnly = it) }
+                switch("Download attachments", o.download) { o = o.copy(download = it) }
+                switch("Only new since last export", o.onlyNew) { o = o.copy(onlyNew = it) }
+                if (id in servers) {
+                    OutlinedButton({ work { channels[id] = textChannels(id) } }) { Text("Choose channels (hold for settings)") }
+                    for (ch in channels[id].orEmpty()) {
+                        val c = ch.getString("id"); val n = "#" + ch.getString("name")
+                        ChatRow(n, (opts[c] ?: o).label(), c !in skipped, null, { if (!skipped.remove(c)) skipped.add(c) }) { opts[id] = o; editing = c to n }
+                    }
+                }
+                Button({ opts[id] = o; editing = parent?.let { it to picked[it].orEmpty() } }, Modifier.fillMaxWidth().height(64.dp)) { Text("Save") }
+            }
+        }
+    }
+}

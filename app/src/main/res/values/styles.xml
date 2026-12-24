@@ -1,1 +1,1 @@
-<resources><style name="AppTheme" parent="Theme.Material3Expressive.DynamicColors.DayNight.NoActionBar"/></resources>
+<resources><style name="AppTheme" parent="android:Theme.Material.NoActionBar"/></resources>
