@@ -14,13 +14,6 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > app/release.p12; fi
-          set -o pipefail
-          gradle assembleRelease > build.log 2>&1 && exit 0
-          cat build.log
-          awk '/^e: |Missing class|What went wrong/{n=5} n>0{print "::error::" $0; n--}' build.log | head -9
-          exit 1
-            grep -E "^e: |^ERROR|Missing class|What went wrong|^> [A-Z]|   > " build.log | head -8 | sed "s/^/::error::/"
-            exit 1
-          fi
+          gradle assembleRelease
       - uses: actions/upload-artifact@v4
         with: { name: ChatExport-apk, path: app/build/outputs/apk/release/*.apk }
