@@ -99,10 +99,13 @@ class MainActivity : ComponentActivity() {
             val prefs = getSharedPreferences("last", MODE_PRIVATE)
             val ok = java.util.concurrent.atomic.AtomicInteger(); val failed = java.util.concurrent.atomic.AtomicInteger()
             // several channels at once for bots; accounts stay one at a time to lower ban risk
-            val pool = java.util.concurrent.Executors.newFixedThreadPool(if (account) 1 else 4)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(if (account) 1 else 6)
             val jobs = mutableListOf<java.util.concurrent.Future<*>>()
-            ZipOutputStream(contentResolver.openOutputStream(uri, "wt")!!).use { zip ->
+            ZipOutputStream(contentResolver.openOutputStream(uri, "wt")!!.buffered(65536)).use { zip ->
+                zip.setLevel(1)
+                Live.cancel = false; Live.messages.set(0); Live.done.set(0); Live.total = 0; lastExport = null; exporting = true
                 fun one(id: String, name: String, o: Opt) {
+                    Live.total++
                     jobs += pool.submit {
                     note = "Exporting $name"
                     try {
@@ -113,6 +116,7 @@ class MainActivity : ComponentActivity() {
                             prefs.edit().putLong(id, newest).apply()
                         ok.incrementAndGet()
                     } catch (e: Exception) { failed.incrementAndGet() }
+                    Live.done.incrementAndGet()
                     }
                 }
                 for ((id, name) in picked.toMap()) if (id !in servers) one(id, name, opts[id] ?: Opt())
@@ -125,9 +129,29 @@ class MainActivity : ComponentActivity() {
                 jobs.forEach { it.get() }
                 pool.shutdown()
             }
+            lastExport = uri
             note = "Saved $ok chats. $failed failed or had no access."
             remember(this, "history", JSONObject().put("name", java.time.LocalDateTime.now().toString().take(19).replace('T', ' ') + " · $ok chats").put("uri", uri.toString()))
-            } finally { stopService(Intent(this, ExportService::class.java)) }
+            } finally { exporting = false; stopService(Intent(this, ExportService::class.java)) }
+        }
+    }
+
+    private var exporting by mutableStateOf(false)
+    private var lastExport by mutableStateOf<Uri?>(null)
+
+    @Composable private fun Progress() {
+        var tick by remember { mutableIntStateOf(0) }
+        LaunchedEffect(Unit) { while (true) { kotlinx.coroutines.delay(500); tick++ } }
+        val seconds = tick / 2
+        val count = remember(tick) { Live.messages.get() }
+        val done = remember(tick) { Live.done.get() }
+        ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 8.dp), shape = RoundedCornerShape(32.dp)) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LinearWavyProgressIndicator(progress = { done.toFloat() / maxOf(Live.total, 1) }, modifier = Modifier.fillMaxWidth())
+                Text("$done of ${Live.total} chats", style = MaterialTheme.typography.titleLargeEmphasized)
+                Text("$count messages · ${count / maxOf(seconds, 1)}/s · ${seconds / 60}m ${seconds % 60}s")
+                OutlinedButton({ Live.cancel = true }) { Text("Cancel") }
+            }
         }
     }
 
@@ -160,6 +184,11 @@ class MainActivity : ComponentActivity() {
                 LinearWavyProgressIndicator(progress = { (step + 1) / 4f }, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp))
                 Text(listOf("Let's get\nyou in", "Is this\nyou?", "Pick your\nchats", "Ready to\nexport")[step], style = MaterialTheme.typography.displayMediumEmphasized, fontWeight = FontWeight.Black)
                 if (busy) LoadingIndicator(Modifier.align(Alignment.CenterHorizontally))
+                if (exporting) Progress()
+                lastExport?.let { u -> FilledTonalButton({
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/zip")
+                        .putExtra(Intent.EXTRA_STREAM, u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share export"))
+                }, Modifier.fillMaxWidth()) { Text("Share last export") } }
                 if (note.isNotEmpty()) Text(note, Modifier.padding(vertical = 8.dp))
                 AnimatedContent(step, transitionSpec = { slideInHorizontally(spring(0.75f, 300f)) { it } + fadeIn() togetherWith fadeOut() }, label = "step") { s ->
                     when (s) { 0 -> SignIn(); 1 -> Confirm(); 2 -> Picker(); else -> Summary() }
@@ -268,7 +297,12 @@ class MainActivity : ComponentActivity() {
         var openServers by remember { mutableStateOf(false) }
         var openDms by remember { mutableStateOf(false) }
         OutlinedTextField(query, { query = it }, label = { Text("Search chats") }, singleLine = true, shape = RoundedCornerShape(50), modifier = Modifier.fillMaxWidth())
-        Text("Tap to select, hold for settings.")
+        Text("Tap to select, hold for settings. ${picked.size} selected.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AssistChip({ for (g in guilds) { val id = g.getString("id"); picked[id] = g.getString("name"); if (id !in servers) servers.add(id) } }, { Text("All servers") })
+            AssistChip({ for (d in dms) { val id = d.getString("id"); picked[id] = d.optJSONArray("recipients")?.objects()?.joinToString { it.getString("username") } ?: id } }, { Text("All DMs") })
+            AssistChip({ picked.clear(); servers.clear() }, { Text("Clear") })
+        }
         FilledTonalButton({ openServers = !openServers }, Modifier.fillMaxWidth().height(64.dp)) { Text((if (openServers) "⌄" else "›") + "  Servers") }
         if (openServers) for (g in guilds) {
             val id = g.getString("id"); val name = g.getString("name")
@@ -317,9 +351,9 @@ class MainActivity : ComponentActivity() {
                 }
                 field("How many messages (blank = all)", if (o.count == 0) "" else o.count.toString()) { o = o.copy(count = it.toIntOrNull() ?: 0) }
                 Choices(listOf("First → last", "Last → first"), { (it == "First → last") == o.oldestFirst }) { o = o.copy(oldestFirst = it == "First → last") }
-                Choices(listOf("HTML", "JSON", "CSV", "TXT", "All"), { it.lowercase() in o.formats }) {
+                Choices(listOf("HTML", "JSON", "CSV", "TXT", "MD", "All"), { it.lowercase() in o.formats }) {
                     val f = it.lowercase()
-                    val next = if (f == "all") setOf("html", "json", "csv", "txt") else if (f in o.formats) o.formats - f else o.formats + f
+                    val next = if (f == "all") setOf("html", "json", "csv", "txt", "md") else if (f in o.formats) o.formats - f else o.formats + f
                     if (next.isNotEmpty()) o = o.copy(formats = next)
                 }
                 field("From date (YYYY-MM-DD)", o.from) { o = o.copy(from = it) }

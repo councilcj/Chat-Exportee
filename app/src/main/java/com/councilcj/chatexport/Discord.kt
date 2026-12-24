@@ -24,12 +24,40 @@ data class Opt(
         (if (download) " · media" else "") + (if (onlyNew) " · new only" else "")
 }
 
+object Live {
+    @Volatile var cancel = false
+    val messages = java.util.concurrent.atomic.AtomicInteger()
+    val done = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile var total = 0
+}
+
+// attachments download while messages are still being fetched
+private val media = Executors.newFixedThreadPool(8)
+private val pending = ConcurrentHashMap<String, java.util.concurrent.Future<File?>>()
+
+private fun prefetch(a: JSONObject) {
+    pending.computeIfAbsent(a.getString("id")) {
+        media.submit(java.util.concurrent.Callable<File?> {
+            var tmp: File? = null
+            try {
+                val url = URL(a.getString("url"))
+                if (!Live.cancel && url.protocol == "https" && url.host in setOf("cdn.discordapp.com", "media.discordapp.net")) {
+                    val file = File.createTempFile("att", null).also { tmp = it }
+                    url.openStream().use { input -> file.outputStream().use { input.copyTo(it, 65536) } }
+                    file
+                } else null
+            } catch (e: Exception) { tmp?.delete(); null }
+        })
+    }
+}
+
 fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 fun snowflake(date: LocalDate) = (date.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli() - 1420070400000L) shl 22
 
 class Api(private val token: String, private val account: Boolean) {
     fun get(path: String): String {
         while (true) {
+            check(!Live.cancel) { "Cancelled" }
             if (account) Thread.sleep(350)
             val h = URL("https://discord.com/api/v10$path").openConnection() as HttpURLConnection
             h.setRequestProperty("Authorization", if (account) token else "Bot $token")
@@ -66,6 +94,8 @@ class Api(private val token: String, private val account: Boolean) {
                 if (who.isNotEmpty() && author.getString("username").lowercase() !in who && author.getString("id") !in who) continue
                 if (o.mediaOnly && m.getJSONArray("attachments").length() == 0 && "http" !in text) continue
                 out += m
+                Live.messages.incrementAndGet()
+                if (o.download) m.getJSONArray("attachments").objects().forEach(::prefetch)
                 if (o.count > 0 && out.size >= o.count) return out to newest
             }
             if (page.size < 100) return out to newest
@@ -82,22 +112,10 @@ private const val CSS = "body{margin:0;background:#313338;color:#dbdee1;font:15p
 
 fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObject>, o: Opt) {
     val dir = safe(name) + " " + id
-    // download attachments in parallel first, then write this chat into the zip
-    val temps = ConcurrentHashMap<String, Pair<String, File>>()
-    if (o.download) {
-        val pool = Executors.newFixedThreadPool(4)
-        for (m in msgs) for (a in m.getJSONArray("attachments").objects()) pool.execute {
-            var tmp: File? = null
-            try {
-                val url = URL(a.getString("url"))
-                if (url.protocol == "https" && url.host in setOf("cdn.discordapp.com", "media.discordapp.net")) {
-                    val file = File.createTempFile("att", null).also { tmp = it }
-                    url.openStream().use { input -> file.outputStream().use { input.copyTo(it) } }
-                    temps[a.getString("id")] = ("media/" + a.getString("id") + "_" + safe(a.getString("filename")).replace(" ", "_")) to file
-                }
-            } catch (e: Exception) { tmp?.delete() } // the HTML keeps the online link
-        }
-        pool.shutdown(); pool.awaitTermination(6, TimeUnit.HOURS)
+    val temps = mutableMapOf<String, Pair<String, File>>()
+    if (o.download) for (m in msgs) for (a in m.getJSONArray("attachments").objects()) {
+        val key = a.getString("id")
+        pending.remove(key)?.get()?.let { temps[key] = ("media/" + key + "_" + safe(a.getString("filename")).replace(" ", "_")) to it }
     }
     synchronized(zip) {
     val local = mutableMapOf<String, String>()
@@ -109,7 +127,7 @@ fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObj
     for (f in o.formats) {
         zip.putNextEntry(ZipEntry("$dir/chat.$f"))
         fun put(s: String) = (zip as OutputStream).write(s.toByteArray())
-        if (f == "json") put(JSONArray(msgs).toString(2))
+        if (f == "json") { put("["); msgs.forEachIndexed { i, m -> put((if (i > 0) ",\n" else "\n") + m.toString()) }; put("\n]") }
         if (f == "csv") put("time,author,content,attachments\n")
         if (f == "html") put("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><style>$CSS</style><header># ${esc(name)} <small>${msgs.size} messages</small></header>\n")
         var day = ""
@@ -120,6 +138,7 @@ fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObj
             val files = m.getJSONArray("attachments").objects()
             val links = files.joinToString(" ") { it.getString("url") }
             if (f == "csv") put("${cell(time)},${cell(who)},${cell(text)},${cell(links)}\n")
+            if (f == "md") put("**$who** · ${time.take(16).replace('T', ' ')}\n$text $links\n\n")
             if (f == "txt") put("[$time] $who: $text $links\n")
             if (f == "html") {
                 if (time.take(10) != day) { day = time.take(10); put("<h4>$day</h4>") }
