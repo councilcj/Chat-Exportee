@@ -15,6 +15,6 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > app/release.p12; fi
           set -o pipefail
-          gradle assembleRelease 2>&1 | tee build.log || { grep -E "^e:|error:|wrong:|^> |ERROR|Missing class" build.log | head -9 | sed "s/^/::error::/"; exit 1; }
+          gradle assembleRelease 2>&1 | tee build.log || { (grep -E "^e: |^ERROR|Missing class" build.log; grep -A6 "What went wrong" build.log) | head -8 | sed "s/^/::error::/"; exit 1; }
       - uses: actions/upload-artifact@v4
         with: { name: ChatExport-apk, path: app/build/outputs/apk/release/*.apk }
