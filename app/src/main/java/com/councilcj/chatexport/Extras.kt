@@ -28,6 +28,13 @@ fun threads(api: Api, guild: String, parents: List<JSONObject>, bot: Boolean): L
     val out = mutableListOf<JSONObject>()
     val ids = parents.map { it.getString("id") }.toSet()
     if (bot) runCatching { out += JSONObject(api.get("/guilds/$guild/threads/active")).getJSONArray("threads").objects().filter { it.getString("parent_id") in ids } }
+    if (!bot) for (p in ids) runCatching {
+        var offset = 0
+        do {
+            val r = JSONObject(api.get("/channels/$p/threads/search?archived=false&limit=25&offset=$offset"))
+            out += r.getJSONArray("threads").objects(); offset += 25
+        } while (r.optBoolean("has_more"))
+    }
     for (p in ids) runCatching {
         var before = ""
         while (true) {
@@ -36,7 +43,6 @@ fun threads(api: Api, guild: String, parents: List<JSONObject>, bot: Boolean): L
             out += list
             if (!r.optBoolean("has_more") || list.isEmpty()) break
             before = "&before=" + android.net.Uri.encode(list.last().getJSONObject("thread_metadata").getString("archive_timestamp"))
-            Thread.sleep(1000)
         }
     }
     return out.distinctBy { it.getString("id") }

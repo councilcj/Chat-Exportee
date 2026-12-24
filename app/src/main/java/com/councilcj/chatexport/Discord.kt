@@ -2,7 +2,11 @@ package com.councilcj.chatexport
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.LocalDate
@@ -13,7 +17,7 @@ import java.util.zip.ZipOutputStream
 data class Opt(
     val count: Int = 0, val oldestFirst: Boolean = true, val formats: Set<String> = setOf("html"),
     val from: String = "", val to: String = "", val keyword: String = "", val people: String = "",
-    val mediaOnly: Boolean = false, val download: Boolean = false, val onlyNew: Boolean = false
+    val mediaOnly: Boolean = false, val download: Boolean = true, val onlyNew: Boolean = false
 ) {
     fun label() = (if (count == 0) "All" else "Latest $count") + " · " + (if (oldestFirst) "first → last" else "last → first") +
         " · " + formats.joinToString().uppercase() + (if (from + to + keyword + people != "" || mediaOnly) " · filtered" else "") +
@@ -26,6 +30,7 @@ fun snowflake(date: LocalDate) = (date.atStartOfDay().toInstant(ZoneOffset.UTC).
 class Api(private val token: String, private val account: Boolean) {
     fun get(path: String): String {
         while (true) {
+            if (account) Thread.sleep(350)
             val h = URL("https://discord.com/api/v10$path").openConnection() as HttpURLConnection
             h.setRequestProperty("Authorization", if (account) token else "Bot $token")
             if (!account) h.setRequestProperty("User-Agent", "DiscordBot (https://github.com/councilcj, 2.0)")
@@ -33,7 +38,11 @@ class Api(private val token: String, private val account: Boolean) {
             val code = h.responseCode
             if (code == 429) { Thread.sleep(((h.getHeaderField("Retry-After")?.toDoubleOrNull() ?: 5.0) * 1000).toLong() + 250); continue }
             check(code == 200) { "Discord returned $code" }
-            return h.inputStream.bufferedReader().use { it.readText() }
+            val body = h.inputStream.bufferedReader().use { it.readText() }
+            // wait only when Discord says the limit is used up
+            if (h.getHeaderField("X-RateLimit-Remaining") == "0")
+                Thread.sleep(((h.getHeaderField("X-RateLimit-Reset-After")?.toDoubleOrNull() ?: 1.0) * 1000).toLong())
+            return body
         }
     }
 
@@ -61,30 +70,41 @@ class Api(private val token: String, private val account: Boolean) {
             }
             if (page.size < 100) return out to newest
             before = page.last().getString("id").toLong()
-            Thread.sleep(1000)
         }
     }
 }
 
 private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 private fun cell(s: String) = "\"" + (if (s.isNotEmpty() && s[0] in "=+-@") "'$s" else s).replace("\"", "\"\"") + "\""
-private fun safe(s: String) = s.replace(Regex("[^\\p{L}\\p{N} ._-]"), "_").take(60)
+private fun safe(s: String) = s.replace(Regex("[^\\p{L}\\p{N} ._-]"), "_").takeLast(80)
 
 private const val CSS = "body{margin:0;background:#313338;color:#dbdee1;font:15px/1.45 sans-serif}header{position:sticky;top:0;background:#2b2d31;padding:14px 16px;font-size:20px;font-weight:700}.m{display:flex;gap:12px;padding:8px 16px}.a{width:40px;height:40px;border-radius:50%;flex:none;background:#5865f2;text-align:center;line-height:40px;color:#fff}.b{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}small{color:#949ba4}a{color:#00a8fc}img,video{display:block;max-width:100%;max-height:320px;border-radius:10px;margin-top:6px}.q{color:#949ba4;border-left:2px solid #6d6f78;padding-left:8px}.e{background:#2b2d31;border-left:4px solid #5865f2;border-radius:6px;padding:8px 12px;margin-top:6px}.r{display:inline-block;background:#404249;border-radius:8px;padding:1px 8px;margin:4px 4px 0 0}h4{text-align:center;color:#949ba4;border-bottom:1px solid #4e5058;margin:12px 16px;font-size:12px}"
 
 fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObject>, o: Opt) {
     val dir = safe(name) + " " + id
-    val local = mutableMapOf<String, String>()
-    if (o.download) for (m in msgs) for (a in m.getJSONArray("attachments").objects()) {
-        val url = URL(a.getString("url"))
-        if (url.protocol != "https" || url.host !in setOf("cdn.discordapp.com", "media.discordapp.net")) continue
-        val path = "media/" + a.getString("id") + "_" + safe(a.getString("filename"))
-        runCatching {
-            url.openStream().use { input ->
-                zip.putNextEntry(ZipEntry("$dir/$path")); input.copyTo(zip); zip.closeEntry()
-                local[a.getString("id")] = path.replace(" ", "%20")
-            }
+    // download attachments in parallel first, then write this chat into the zip
+    val temps = ConcurrentHashMap<String, Pair<String, File>>()
+    if (o.download) {
+        val pool = Executors.newFixedThreadPool(4)
+        for (m in msgs) for (a in m.getJSONArray("attachments").objects()) pool.execute {
+            var tmp: File? = null
+            try {
+                val url = URL(a.getString("url"))
+                if (url.protocol == "https" && url.host in setOf("cdn.discordapp.com", "media.discordapp.net")) {
+                    val file = File.createTempFile("att", null).also { tmp = it }
+                    url.openStream().use { input -> file.outputStream().use { input.copyTo(it) } }
+                    temps[a.getString("id")] = ("media/" + a.getString("id") + "_" + safe(a.getString("filename")).replace(" ", "_")) to file
+                }
+            } catch (e: Exception) { tmp?.delete() } // the HTML keeps the online link
         }
+        pool.shutdown(); pool.awaitTermination(6, TimeUnit.HOURS)
+    }
+    synchronized(zip) {
+    val local = mutableMapOf<String, String>()
+    for ((key, file) in temps) {
+        zip.putNextEntry(ZipEntry("$dir/${file.first}")); file.second.inputStream().use { it.copyTo(zip) }; zip.closeEntry()
+        file.second.delete()
+        local[key] = file.first
     }
     for (f in o.formats) {
         zip.putNextEntry(ZipEntry("$dir/chat.$f"))
@@ -121,5 +141,6 @@ fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObj
             }
         }
         zip.closeEntry()
+    }
     }
 }

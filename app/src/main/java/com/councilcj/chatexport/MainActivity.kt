@@ -85,7 +85,7 @@ class MainActivity : ComponentActivity() {
         step = 2
     }
 
-    private fun textChannels(g: String) = JSONArray(api.get("/guilds/$g/channels")).objects().filter { it.getInt("type") in listOf(0, 2, 5, 15) }
+    private fun textChannels(g: String) = JSONArray(api.get("/guilds/$g/channels")).objects().filter { it.getInt("type") in listOf(0, 2, 5, 15, 16) }
 
     private var viewing by mutableStateOf<List<java.io.File>?>(null)
     private var shown by mutableStateOf<java.io.File?>(null)
@@ -97,9 +97,13 @@ class MainActivity : ComponentActivity() {
         work {
             try {
             val prefs = getSharedPreferences("last", MODE_PRIVATE)
-            var ok = 0; var failed = 0
+            val ok = java.util.concurrent.atomic.AtomicInteger(); val failed = java.util.concurrent.atomic.AtomicInteger()
+            // several channels at once for bots; accounts stay one at a time to lower ban risk
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(if (account) 1 else 4)
+            val jobs = mutableListOf<java.util.concurrent.Future<*>>()
             ZipOutputStream(contentResolver.openOutputStream(uri, "wt")!!).use { zip ->
                 fun one(id: String, name: String, o: Opt) {
+                    jobs += pool.submit {
                     note = "Exporting $name"
                     try {
                         val (found, newest) = api.messages(id, o, prefs.getLong(id, 0))
@@ -107,16 +111,19 @@ class MainActivity : ComponentActivity() {
                         // only move the bookmark after a complete, unfiltered export
                         if (newest > 0 && o.count == 0 && !o.mediaOnly && (o.keyword + o.people + o.from + o.to).isBlank())
                             prefs.edit().putLong(id, newest).apply()
-                        ok++
-                    } catch (e: Exception) { failed++ }
+                        ok.incrementAndGet()
+                    } catch (e: Exception) { failed.incrementAndGet() }
+                    }
                 }
                 for ((id, name) in picked.toMap()) if (id !in servers) one(id, name, opts[id] ?: Opt())
                 for (g in servers.toList()) {
                     val list = textChannels(g).filter { it.getString("id") !in skipped }
-                    for (ch in list) if (ch.getInt("type") != 15) { val id = ch.getString("id"); one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: Opt()) }
+                    for (ch in list) if (ch.getInt("type") < 15) { val id = ch.getString("id"); one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: Opt()) }
                     note = "Finding threads"
                     for (t in threads(api, g, list, !account)) { val p = t.getString("parent_id"); one(t.getString("id"), picked[g] + " " + t.getString("name"), opts[p] ?: opts[g] ?: Opt()) }
                 }
+                jobs.forEach { it.get() }
+                pool.shutdown()
             }
             note = "Saved $ok chats. $failed failed or had no access."
             remember(this, "history", JSONObject().put("name", java.time.LocalDateTime.now().toString().take(19).replace('T', ' ') + " · $ok chats").put("uri", uri.toString()))
