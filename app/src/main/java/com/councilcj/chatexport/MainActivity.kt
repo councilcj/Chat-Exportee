@@ -10,6 +10,10 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import androidx.core.view.WindowCompat
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -61,14 +65,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        settings = Settings(this)
         setContent {
-            val dark = isSystemInDarkTheme()
+            val dark = settings.theme == "Dark" || (settings.theme == "System" && isSystemInDarkTheme())
             val c = LocalContext.current
-            val colors = if (Build.VERSION.SDK_INT >= 31) (if (dark) dynamicDarkColorScheme(c) else dynamicLightColorScheme(c))
+            var colors = if (Build.VERSION.SDK_INT >= 31 && settings.dynamic) (if (dark) dynamicDarkColorScheme(c) else dynamicLightColorScheme(c))
                 else if (dark) darkColorScheme() else expressiveLightColorScheme()
-            MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive()) { App() }
+            if (dark && settings.black) colors = colors.copy(background = Color.Black, surface = Color.Black)
+            // keep status bar icons readable when the theme differs from the system's
+            SideEffect { WindowCompat.getInsetsController(window, window.decorView).apply { isAppearanceLightStatusBars = !dark; isAppearanceLightNavigationBars = !dark } }
+            MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive()) {
+                if (!settings.onboarded) Onboarding { settings.onboarded = true; settings.save() } else App()
+            }
         }
     }
+
+    private lateinit var settings: Settings
+    private var showSettings by mutableStateOf(false)
 
     private fun work(block: () -> Unit) {
         if (busy) return
@@ -119,12 +132,12 @@ class MainActivity : ComponentActivity() {
                     Live.done.incrementAndGet()
                     }
                 }
-                for ((id, name) in picked.toMap()) if (id !in servers) one(id, name, opts[id] ?: Opt())
+                for ((id, name) in picked.toMap()) if (id !in servers) one(id, name, opts[id] ?: settings.defaults())
                 for (g in servers.toList()) {
                     val list = textChannels(g).filter { it.getString("id") !in skipped }
-                    for (ch in list) if (ch.getInt("type") < 15) { val id = ch.getString("id"); one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: Opt()) }
+                    for (ch in list) if (ch.getInt("type") < 15) { val id = ch.getString("id"); one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: settings.defaults()) }
                     note = "Finding threads"
-                    for (t in threads(api, g, list, !account)) { val p = t.getString("parent_id"); one(t.getString("id"), picked[g] + " " + t.getString("name"), opts[p] ?: opts[g] ?: Opt()) }
+                    for (t in threads(api, g, list, !account)) { val p = t.getString("parent_id"); one(t.getString("id"), picked[g] + " " + t.getString("name"), opts[p] ?: opts[g] ?: settings.defaults()) }
                 }
                 jobs.forEach { it.get() }
                 pool.shutdown()
@@ -162,6 +175,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun App() {
         val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { it?.let(::export) }
         val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { save.launch("discord-export.zip") }
+        if (showSettings) { SettingsScreen(settings) { showSettings = false }; return }
         BackHandler(step > 0) { if (!busy) step-- }
         Scaffold(
             floatingActionButton = {
@@ -181,7 +195,10 @@ class MainActivity : ComponentActivity() {
             }
         ) { pad ->
             Column(Modifier.fillMaxSize().padding(pad).padding(horizontal = 20.dp)) {
-                LinearWavyProgressIndicator(progress = { (step + 1) / 4f }, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LinearWavyProgressIndicator(progress = { (step + 1) / 4f }, modifier = Modifier.weight(1f))
+                    FilledTonalIconButton({ showSettings = true }, modifier = Modifier.semantics { contentDescription = "Settings" }) { Text("⚙", style = MaterialTheme.typography.titleLarge) }
+                }
                 Text(listOf("Let's get\nyou in", "Is this\nyou?", "Pick your\nchats", "Ready to\nexport")[step], style = MaterialTheme.typography.displayMediumEmphasized, fontWeight = FontWeight.Black)
                 if (busy) LoadingIndicator(Modifier.align(Alignment.CenterHorizontally))
                 if (exporting) Progress()
@@ -190,12 +207,13 @@ class MainActivity : ComponentActivity() {
                         .putExtra(Intent.EXTRA_STREAM, u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share export"))
                 }, Modifier.fillMaxWidth()) { Text("Share last export") } }
                 if (note.isNotEmpty()) Text(note, Modifier.padding(vertical = 8.dp))
-                AnimatedContent(step, transitionSpec = { slideInHorizontally(spring(0.75f, 300f)) { it } + fadeIn() togetherWith fadeOut() }, label = "step") { s ->
+                AnimatedContent(step, transitionSpec = { val dir = if (targetState > initialState) 1 else -1
+                    slideInHorizontally(spring(0.75f, 300f)) { it * dir } + fadeIn() togetherWith slideOutHorizontally { -it * dir } + fadeOut() }, label = "step") { s ->
                     when (s) { 0 -> SignIn(); 1 -> Confirm(); 2 -> Picker(); else -> Summary() }
                 }
             }
         }
-        editing?.let { (id, title) -> Settings(id, title) }
+        editing?.let { (id, title) -> ChatSettings(id, title) }
         viewing?.let { Viewer(it) }
     }
 
@@ -251,7 +269,7 @@ class MainActivity : ComponentActivity() {
         // the whole screen area takes the swipe, not just the card
         Column(Modifier.fillMaxSize().pointerInput(Unit) {
             detectHorizontalDragGestures(
-                onDragEnd = { if (!busy && abs(drag) > size.width / 4) { if (drag > 0) load() else step = 0 }; drag = 0f },
+                onDragEnd = { if (!busy && abs(drag) > size.width / 4) { if (drag < 0) load() else step = 0 }; drag = 0f },
                 onDragCancel = { drag = 0f }
             ) { change, d -> change.consume(); drag += d }
         }.padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -265,7 +283,7 @@ class MainActivity : ComponentActivity() {
                     Text("@${me.optString("username")}\nID $id")
                 }
             }
-            Text("Swipe right for yes, left for no")
+            Text("Swipe left for yes, right for no")
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 FilledTonalButton({ step = 0 }, Modifier.height(72.dp).width(110.dp), enabled = !busy) { Text("No") }
                 Button({ load() }, Modifier.height(72.dp).width(150.dp), enabled = !busy) { Text("Yes") }
@@ -306,7 +324,7 @@ class MainActivity : ComponentActivity() {
         FilledTonalButton({ openServers = !openServers }, Modifier.fillMaxWidth().height(64.dp)) { Text((if (openServers) "⌄" else "›") + "  Servers") }
         if (openServers) for (g in guilds) {
             val id = g.getString("id"); val name = g.getString("name")
-            if (name.contains(query, true)) ChatRow(name, (opts[id] ?: Opt()).label(), id in picked,
+            if (name.contains(query, true)) ChatRow(name, (opts[id] ?: settings.defaults()).label(), id in picked,
                 if (g.isNull("icon")) null else "https://cdn.discordapp.com/icons/$id/${g.getString("icon")}.png?size=96",
                 { toggle(id, name, true) }) { picked[id] = name; if (id !in servers) servers.add(id); editing = id to name }
         }
@@ -316,7 +334,7 @@ class MainActivity : ComponentActivity() {
             for (d in dms) {
                 val id = d.getString("id")
                 val name = if (d.isNull("name")) d.optJSONArray("recipients")?.objects()?.joinToString { it.getString("username") }.orEmpty() else d.getString("name")
-                if (name.contains(query, true)) ChatRow(name, (opts[id] ?: Opt()).label(), id in picked, null, { toggle(id, name, false) }) { picked[id] = name; editing = id to name }
+                if (name.contains(query, true)) ChatRow(name, (opts[id] ?: settings.defaults()).label(), id in picked, null, { toggle(id, name, false) }) { picked[id] = name; editing = id to name }
             }
         }
     }
@@ -325,19 +343,19 @@ class MainActivity : ComponentActivity() {
         for ((id, name) in picked) ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(32.dp)) {
             Column(Modifier.padding(20.dp)) {
                 Text(name, style = MaterialTheme.typography.titleLargeEmphasized)
-                Text((opts[id] ?: Opt()).label())
+                Text((opts[id] ?: settings.defaults()).label())
                 if (id in servers) {
                     val list = channels[id]
                     if (list == null) Text("Entire server")
-                    else for (ch in list) { val c = ch.getString("id"); if (c !in skipped) Text("#${ch.getString("name")}: ${(opts[c] ?: opts[id] ?: Opt()).label()}") }
+                    else for (ch in list) { val c = ch.getString("id"); if (c !in skipped) Text("#${ch.getString("name")}: ${(opts[c] ?: opts[id] ?: settings.defaults()).label()}") }
                 }
             }
         }
     }
 
-    @Composable private fun Settings(id: String, title: String) {
+    @Composable private fun ChatSettings(id: String, title: String) {
         val parent = channels.entries.firstOrNull { e -> e.value.any { it.getString("id") == id } }?.key
-        var o by remember(id) { mutableStateOf(opts[id] ?: opts[parent] ?: Opt()) }
+        var o by remember(id) { mutableStateOf(opts[id] ?: opts[parent] ?: settings.defaults()) }
         ModalBottomSheet(onDismissRequest = { editing = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(title, style = MaterialTheme.typography.headlineMediumEmphasized)
