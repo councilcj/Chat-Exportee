@@ -14,6 +14,6 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > app/release.p12; fi
-          gradle assembleRelease
+          gradle assembleRelease > build.log 2>&1 || { cat build.log; grep -E "^e: |^ERROR" build.log | head -8 | sed "s/^/::error::/"; exit 1; }
       - uses: actions/upload-artifact@v4
         with: { name: ChatExport-apk, path: app/build/outputs/apk/release/*.apk }
