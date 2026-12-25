@@ -10,6 +10,8 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
@@ -66,16 +68,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         settings = Settings(this)
+        Cfg.load(getSharedPreferences("settings", MODE_PRIVATE))
         setContent {
             val dark = settings.theme == "Dark" || (settings.theme == "System" && isSystemInDarkTheme())
             val c = LocalContext.current
             var colors = if (Build.VERSION.SDK_INT >= 31 && settings.dynamic) (if (dark) dynamicDarkColorScheme(c) else dynamicLightColorScheme(c))
                 else if (dark) darkColorScheme() else expressiveLightColorScheme()
+            if (!(Build.VERSION.SDK_INT >= 31 && settings.dynamic)) {
+                val accent = when (Cfg.str("Accent", "Purple")) { "Blue" -> Color(0xFF0B57D0) to Color(0xFFA8C7FA); "Green" -> Color(0xFF146C2E) to Color(0xFFA8DAB5); "Orange" -> Color(0xFF8B5000) to Color(0xFFFFB870); else -> null }
+                if (accent != null) colors = colors.copy(primary = if (dark) accent.second else accent.first, onPrimary = if (dark) Color.Black else Color.White)
+            }
             if (dark && settings.black) colors = colors.copy(background = Color.Black, surface = Color.Black)
             // keep status bar icons readable when the theme differs from the system's
             SideEffect { WindowCompat.getInsetsController(window, window.decorView).apply { isAppearanceLightStatusBars = !dark; isAppearanceLightNavigationBars = !dark } }
-            MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive()) {
+            val density = LocalDensity.current
+            val scale = when (Cfg.str("Text size", "Normal")) { "Large" -> 1.15f; "Small" -> 0.9f; else -> 1f }
+            MaterialExpressiveTheme(colorScheme = colors, motionScheme = if (Cfg.on("Calmer motion", false)) MotionScheme.standard() else MotionScheme.expressive()) {
+                CompositionLocalProvider(LocalDensity provides Density(density.density, density.fontScale * scale)) {
                 if (!settings.onboarded) Onboarding { settings.onboarded = true; settings.save() } else App()
+                }
             }
         }
     }
@@ -195,10 +206,7 @@ class MainActivity : ComponentActivity() {
             }
         ) { pad ->
             Column(Modifier.fillMaxSize().padding(pad).padding(horizontal = 20.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LinearWavyProgressIndicator(progress = { (step + 1) / 4f }, modifier = Modifier.weight(1f))
-                    FilledTonalIconButton({ showSettings = true }, modifier = Modifier.semantics { contentDescription = "Settings" }) { Text("⚙", style = MaterialTheme.typography.titleLarge) }
-                }
+                FilledTonalIconButton({ showSettings = true }, modifier = Modifier.align(Alignment.End).semantics { contentDescription = "Settings" }) { Text("⚙", style = MaterialTheme.typography.titleLarge) }
                 Text(listOf("Let's get\nyou in", "Is this\nyou?", "Pick your\nchats", "Ready to\nexport")[step], style = MaterialTheme.typography.displayMediumEmphasized, fontWeight = FontWeight.Black)
                 if (busy) LoadingIndicator(Modifier.align(Alignment.CenterHorizontally))
                 if (exporting) Progress()

@@ -78,7 +78,9 @@ class Api(private val token: String, private val account: Boolean) {
     fun messages(id: String, o: Opt, after: Long): Pair<List<JSONObject>, Long> {
         val start = o.from.takeIf { it.isNotBlank() }?.let { snowflake(LocalDate.parse(it)) } ?: 0L
         var before: Long? = o.to.takeIf { it.isNotBlank() }?.let { snowflake(LocalDate.parse(it).plusDays(1)) }
-        val floor = maxOf(start - 1, if (o.onlyNew) after else 0L)
+        val days = Cfg.str("Date range", "All").substringBefore(" ").toLongOrNull()
+        val recent = days?.let { snowflake(LocalDate.now().minusDays(it)) } ?: 0L
+        val floor = maxOf(start - 1, recent, if (o.onlyNew) after else 0L)
         val who = o.people.lowercase().split(",").map { it.trim() }.filter { it.isNotEmpty() }
         val out = mutableListOf<JSONObject>()
         var newest = 0L
@@ -86,19 +88,23 @@ class Api(private val token: String, private val account: Boolean) {
             val page = JSONArray(get("/channels/$id/messages?limit=100" + (before?.let { "&before=$it" } ?: ""))).objects()
             for (m in page) {
                 val mid = m.getString("id").toLong()
-                if (mid <= floor) return out to newest
+                if (mid <= floor) return out to (if (Cfg.filtering) 0L else newest)
                 newest = maxOf(newest, mid)
                 val text = m.optString("content")
                 val author = m.getJSONObject("author")
                 if (o.keyword.isNotBlank() && !text.contains(o.keyword, true)) continue
                 if (who.isNotEmpty() && author.getString("username").lowercase() !in who && author.getString("id") !in who) continue
                 if (o.mediaOnly && m.getJSONArray("attachments").length() == 0 && "http" !in text) continue
+                if (Cfg.on("Skip bot messages", false) && author.optBoolean("bot")) continue
+                if (Cfg.on("Skip system messages", false) && m.optInt("type") !in listOf(0, 19, 20, 23)) continue
+                if (Cfg.on("Links only", false) && "http" !in text) continue
+                if (Cfg.on("Files only", false) && m.getJSONArray("attachments").length() == 0) continue
                 out += m
                 Live.messages.incrementAndGet()
-                if (o.download) m.getJSONArray("attachments").objects().forEach(::prefetch)
-                if (o.count > 0 && out.size >= o.count) return out to newest
+                if (o.download) m.getJSONArray("attachments").objects().filter(Cfg::wants).forEach(::prefetch)
+                if (o.count > 0 && out.size >= o.count) return out to (if (Cfg.filtering) 0L else newest)
             }
-            if (page.size < 100) return out to newest
+            if (page.size < 100) return out to (if (Cfg.filtering) 0L else newest)
             before = page.last().getString("id").toLong()
         }
     }
@@ -129,7 +135,7 @@ fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObj
         fun put(s: String) = (zip as OutputStream).write(s.toByteArray())
         if (f == "json") { put("["); msgs.forEachIndexed { i, m -> put((if (i > 0) ",\n" else "\n") + m.toString()) }; put("\n]") }
         if (f == "csv") put("time,author,content,attachments\n")
-        if (f == "html") put("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><style>$CSS</style><header># ${esc(name)} <small>${msgs.size} messages</small></header>\n")
+        if (f == "html") put("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><style>$CSS${themeCss()}</style><header># ${esc(name)} <small>${msgs.size} messages</small></header>\n")
         var day = ""
         if (f != "json") for (m in msgs) {
             val who = m.getJSONObject("author").getString("username")
@@ -141,10 +147,11 @@ fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObj
             if (f == "md") put("**$who** · ${time.take(16).replace('T', ' ')}\n$text $links\n\n")
             if (f == "txt") put("[$time] $who: $text $links\n")
             if (f == "html") {
-                if (time.take(10) != day) { day = time.take(10); put("<h4>$day</h4>") }
-                val h = StringBuilder("<div class=m><div class=a>${esc(who.take(1).uppercase())}</div><div class=b>")
-                m.optJSONObject("referenced_message")?.let { r -> h.append("<div class=q>↪ ${esc(r.getJSONObject("author").getString("username"))}: ${esc(r.optString("content").take(120))}</div>") }
-                h.append("<b>${esc(who)}</b> <small>${time.substring(11, 16)} UTC</small><br>${esc(text)}")
+                val date = stamp(time, "yyyy-MM-dd")
+                if (date != day && Cfg.on("Date dividers", true)) { day = date; put("<h4>$day</h4>") }
+                val h = StringBuilder("<div class=m>" + (if (Cfg.on("Avatars", true)) "<div class=a>${esc(who.take(1).uppercase())}</div>" else "") + "<div class=b>")
+                m.optJSONObject("referenced_message")?.takeIf { Cfg.on("Replies", true) }?.let { r -> h.append("<div class=q>↪ ${esc(r.getJSONObject("author").getString("username"))}: ${esc(r.optString("content").take(120))}</div>") }
+                h.append("<b>${esc(who)}</b> <small>${stamp(time, clock())}${if (Cfg.on("Show user IDs", false)) " · " + m.getJSONObject("author").getString("id") else ""}${if (Cfg.on("Show edited", false) && !m.isNull("edited_timestamp")) " (edited)" else ""}</small><br>${esc(text)}")
                 for (a in files) {
                     val src = esc(local[a.getString("id")] ?: a.getString("url"))
                     val type = a.optString("content_type")
@@ -154,12 +161,26 @@ fun writeChat(zip: ZipOutputStream, name: String, id: String, msgs: List<JSONObj
                         else -> "<br><a href=\"$src\">${esc(a.getString("filename"))}</a>"
                     })
                 }
-                for (e in m.optJSONArray("embeds")?.objects().orEmpty()) h.append("<div class=e><b>${esc(e.optString("title"))}</b><br>${esc(e.optString("description"))}</div>")
-                for (r in m.optJSONArray("reactions")?.objects().orEmpty()) h.append("<span class=r>${esc(r.getJSONObject("emoji").optString("name"))} ${r.getInt("count")}</span>")
+                for (e in m.optJSONArray("embeds")?.takeIf { Cfg.on("Embeds", true) }?.objects().orEmpty()) h.append("<div class=e><b>${esc(e.optString("title"))}</b><br>${esc(e.optString("description"))}</div>")
+                for (r in m.optJSONArray("reactions")?.takeIf { Cfg.on("Reactions", true) }?.objects().orEmpty()) h.append("<span class=r>${esc(r.getJSONObject("emoji").optString("name"))} ${r.getInt("count")}</span>")
                 put("$h</div></div>\n")
             }
         }
         zip.closeEntry()
     }
     }
+}
+
+private fun clock() = if (Cfg.str("Time format", "24-hour") == "12-hour") "h:mm a" else "HH:mm"
+
+private fun stamp(time: String, pattern: String): String {
+    val zone = if (Cfg.str("Time zone", "Phone") == "UTC") ZoneOffset.UTC else java.time.ZoneId.systemDefault()
+    return java.time.OffsetDateTime.parse(time).atZoneSameInstant(zone).format(java.time.format.DateTimeFormatter.ofPattern(pattern))
+}
+
+private fun themeCss() = when (Cfg.str("HTML theme", "Dark")) {
+    "Light" -> "body{background:#fff;color:#222}header,.e{background:#f2f3f5}.r{background:#e3e5e8}"
+    "Black" -> "body,header{background:#000}"
+    "Compact" -> ".m{padding:2px 12px;font-size:13px}.a{display:none}"
+    else -> ""
 }
