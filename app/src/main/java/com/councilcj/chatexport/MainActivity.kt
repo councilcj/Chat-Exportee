@@ -137,7 +137,7 @@ class MainActivity : ComponentActivity() {
                     val list = textChannels(g).filter { it.getString("id") !in skipped }
                     for (ch in list) if (ch.getInt("type") < 15) { val id = ch.getString("id"); one(id, picked[g] + " " + ch.getString("name"), opts[id] ?: opts[g] ?: settings.defaults()) }
                     note = "Finding threads"
-                    for (t in threads(api, g, list, !account)) { val p = t.getString("parent_id"); one(t.getString("id"), picked[g] + " " + t.getString("name"), opts[p] ?: opts[g] ?: settings.defaults()) }
+                    for (t in threads(api, g, list, !account)) { val p = t.getString("parent_id"); if ((opts[p] ?: opts[g] ?: settings.defaults()).threads) one(t.getString("id"), picked[g] + " " + t.getString("name"), opts[p] ?: opts[g] ?: settings.defaults()) }
                 }
                 jobs.forEach { it.get() }
                 pool.shutdown()
@@ -383,6 +383,7 @@ class MainActivity : ComponentActivity() {
                 switch("Only media or links", o.mediaOnly) { o = o.copy(mediaOnly = it) }
                 switch("Download attachments", o.download) { o = o.copy(download = it) }
                 switch("Only new since last export", o.onlyNew) { o = o.copy(onlyNew = it) }
+                switch("Include threads and forum posts", o.threads) { o = o.copy(threads = it) }
                 if (id in servers) {
                     OutlinedButton({ work { channels[id] = textChannels(id) } }) { Text("Choose channels (hold for settings)") }
                     for (ch in channels[id].orEmpty()) {

@@ -17,7 +17,7 @@ import java.util.zip.ZipOutputStream
 data class Opt(
     val count: Int = 0, val oldestFirst: Boolean = true, val formats: Set<String> = setOf("html"),
     val from: String = "", val to: String = "", val keyword: String = "", val people: String = "",
-    val mediaOnly: Boolean = false, val download: Boolean = true, val onlyNew: Boolean = false
+    val mediaOnly: Boolean = false, val download: Boolean = true, val onlyNew: Boolean = false, val threads: Boolean = true
 ) {
     fun label() = (if (count == 0) "All" else "Latest $count") + " · " + (if (oldestFirst) "first → last" else "last → first") +
         " · " + formats.joinToString().uppercase() + (if (from + to + keyword + people != "" || mediaOnly) " · filtered" else "") +

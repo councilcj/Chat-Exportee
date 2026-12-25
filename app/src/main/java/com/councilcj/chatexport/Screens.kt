@@ -59,7 +59,7 @@ fun Onboarding(done: () -> Unit) {
             }
             Text("${pager.currentPage + 1} of ${pages.size}", Modifier.padding(12.dp), style = MaterialTheme.typography.labelLarge)
             Button({ if (pager.currentPage == pages.lastIndex) done() else scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } },
-                Modifier.fillMaxWidth().height(72.dp), shapes = ButtonDefaults.shapes()) {
+                modifier = Modifier.fillMaxWidth().height(72.dp), shapes = ButtonDefaults.shapes()) {
                 Text(if (pager.currentPage == pages.lastIndex) "Get started" else "Next", style = MaterialTheme.typography.titleLarge)
             }
         }
